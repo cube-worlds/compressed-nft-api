@@ -1,0 +1,41 @@
+{
+  "name": "compressed-nft-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Off-chain API for TON Compressed NFT collections",
+  "license": "MIT",
+  "bin": {
+    "server": "./dist/bin/server.js",
+    "ctl": "./dist/bin/ctl.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/bin/server.js",
+    "ctl": "node dist/bin/ctl.js",
+    "dev:server": "tsx src/bin/server.ts",
+    "dev:ctl": "tsx src/bin/ctl.ts",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@fastify/basic-auth": "^5.1.1",
+    "@fastify/cors": "^9.0.1",
+    "@ton/core": "^0.56.3",
+    "@ton/crypto": "^3.2.0",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.5",
+    "fastify": "^4.28.1",
+    "mongodb": "^6.8.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.10",
+    "tsx": "^4.16.2",
+    "typescript": "^5.5.3",
+    "vitest": "^2.0.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

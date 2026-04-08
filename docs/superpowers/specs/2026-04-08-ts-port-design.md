@@ -1,7 +1,7 @@
 # TypeScript Port of Compressed NFT API — Design
 
 **Date:** 2026-04-08
-**Status:** Draft — pending user review
+**Status:** Implemented — this document reflects the shipped port after reconciliation with the actual code.
 **Scope:** Full in-place replacement of the Go service with a Node.js + TypeScript + MongoDB implementation.
 
 ## Background
@@ -67,9 +67,7 @@ compressed-nft-api/
 │   ├── toncenter.ts      # fetch-based TON Center client
 │   ├── config.ts         # zod-validated env loader
 │   └── types.ts          # shared types + response DTO shapes
-├── test/
-│   ├── unit/
-│   └── parity/           # golden fixtures captured from Go service
+├── test/                # flat layout; vitest picks up *.test.ts
 ├── apidata/              # runtime data dir; contents gitignored
 ├── Dockerfile
 ├── docker-compose.yml
@@ -114,10 +112,10 @@ Database name from `MONGO_DB` (default `cnft`). Three collections.
 **`state`**
 ```ts
 { _id: "current",
-  lastIndex: number,
+  lastIndex: Long,         // BSON Long; TS code reads/writes as bigint
   version: number,
-  rootHash: Binary,
-  address: string | null }
+  rootHash: Binary,        // 32 bytes
+  address: string | null } // Address.toString() form; re-parsed on read
 ```
 - Single document keyed by `_id: "current"`. The state flip is a single-document `updateOne`.
 
@@ -125,30 +123,40 @@ Database name from `MONGO_DB` (default `cnft`). Three collections.
 
 ## `Storage` (`src/storage.ts`)
 
-One class, constructor takes a `Db`. Methods the rest of the app actually calls:
+One class. `Storage.connect(uri, dbName)` is the async factory; the constructor is `(client: MongoClient, dbName: string)` so tests can hand-roll an instance. Methods the rest of the app actually calls:
 
 ```ts
 class Storage {
+  static connect(uri: string, dbName: string): Promise<Storage>;
+  close(): Promise<void>;
   ensureIndexes(): Promise<void>;
 
-  // items
-  itemCount(): Promise<number>;
-  getItem(index: number): Promise<Item>;
-  getItems(from: number, count: number): Promise<Item[]>;
-  getIndex(owner: string): Promise<number>;           // throws NotFoundError
-  addOwners(addresses: string[]): Promise<void>;      // used by `ctl add`
+  // items — indices are bigint across the boundary
+  itemCount(): Promise<bigint>;
+  getItem(index: bigint): Promise<ItemMetadata>;                    // throws NotFoundError
+  getItems(from: bigint, count: bigint): Promise<Array<ItemMetadata | null>>;
+  getIndex(owner: string): Promise<bigint>;                         // throws NotFoundError
+  addOwners(
+    addresses: string[],
+    onSkip?: (owner: string) => void,
+    onAdded?: (owner: string, index: bigint) => void,
+  ): Promise<void>;                                                 // used by `ctl add`
 
   // nodes
-  getNode(index: bigint, version: number): Promise<Node | null>;  // null == missing
-  setNode(index: bigint, version: number, node: Node): Promise<void>;
+  getNode(index: bigint, version: number): Promise<MerkleNode | null>;  // null == missing
+  setNode(index: bigint, version: number, node: MerkleNode): Promise<void>;
 
   // state
-  getCurrentState(): Promise<State | null>;
-  setCurrentState(s: State): Promise<void>;
+  getCurrentState(): Promise<CollectionState | null>;
+  setCurrentState(s: CollectionState): Promise<void>;
 }
 ```
 
-`getNode` returns `null` for missing nodes instead of throwing. The rediscovery code uses `node ?? ZeroNodes[d]` — smaller and clearer than the Go `if err == ErrNodeNotExist` pattern.
+**`getNode` semantics (parity-critical).** `getNode(index, version)` returns the newest stored node at `index` with version **≤ `version`**, not just exact-match. This mirrors Go's `SELECT hash FROM nodes WHERE index = $1 AND version <= $2 ORDER BY version DESC LIMIT 1`. Rediscovery depends on it: unchanged subtrees stay at the version they were first computed, and a later-version lookup falls back through them. The compound index `{ "_id.index": 1, "_id.version": -1 }` makes this a single index seek. Missing nodes return `null`; the rediscovery code uses `node ?? ZeroNodes[d]`.
+
+**`getItems` gap-filling.** Indices with no corresponding document become `null` entries so the returned array length always equals `count`. This matches Go's `GetItems`.
+
+**`ItemMetadata` is synthesized at read time** — the `items` collection stores only `{ _id, owner }`. The `individualContent` cell (`"<index>.json"` as a snake-encoded string tail) is built from the index on each read. Matches Go's `provider/pg/item.go` `makeMetadata`.
 
 ## HTTP routes
 
@@ -163,24 +171,41 @@ class Storage {
 
 CORS: same three allowed origins, methods, and headers as the Go config. `ITEMS_LIMIT = 10000` preserved; query params validated via Fastify JSON Schema.
 
-### Response shapes (byte-level parity)
+### Response shapes
+
+These shapes are what clients actually depend on. The JSON encoding rules are:
+
+- `MerkleNode` → lowercase **hex string** (matches Go `types.Node.MarshalJSON`, not the default `[32]byte` base64).
+- `Address` → `"<workchain>:<hex-hash>"` string (matches Go's custom `address/address.go` `MarshalJSON`, not `Address.toString()` user-friendly form).
+- `Cell` → **base64-encoded BOC** (matches tonutils-go `cell.Cell.MarshalJSON`).
+- Numeric values Go stringifies (`last_index`, `capacity`, item `index`) → **strings**.
 
 **`GET /v1/items`**
 ```json
-{ "items": [{ "index": "0", "owner": "UQ..." }],
+{ "items": [
+    { "metadata": {
+        "owner": "0:abcd...",
+        "individual_content": "<base64 BOC>"
+      },
+      "data_cell": "<base64 BOC>",
+      "index": "0" },
+    null
+  ],
   "last_index": "42",
-  "root": { "hash": "<base64>" } }
+  "root": "<hex>" }
 ```
-- `last_index` and `items[].index` are **strings** (Go uses `strconv.FormatUint`).
-- `root` serializes as `{ "hash": "<base64>" }` because Go's default encoding for `[32]byte` is base64.
+- `items` preserves gaps as `null` (see `Storage.getItems`).
+- `data_cell` is the BOC of `beginCell().storeAddress(owner).storeRef(individualContent).endCell()` — the serialized item leaf.
 
 **`GET /v1/items/:index`** and **`GET /v1/address/:address`**
 ```json
-{ "item": { "index": "3", "owner": "UQ..." },
-  "root": { "hash": "<base64>" },
-  "proof_cell": "<BOC base64>" }
+{ "item": { "metadata": { "owner": "0:ab...", "individual_content": "<base64 BOC>" },
+            "data_cell": "<base64 BOC>",
+            "index": "3" },
+  "root": "<hex>",
+  "proof_cell": "<base64 BOC>" }
 ```
-- `proof_cell` is `Cell.toBoc().toString("base64")` on a cell with two refs: `itemCell` and the Merkle path tree built root-ward from `depth` sibling hashes.
+- `proof_cell` is `Cell.toBoc().toString("base64")` on a cell with two refs: the item cell and the Merkle path tree built root-ward from `depth` sibling hashes.
 - **Parity-critical.** This is what clients verify against the on-chain root.
 
 **`GET /v1/state`**
@@ -188,11 +213,11 @@ CORS: same three allowed origins, methods, and headers as the Go config. `ITEMS_
 { "depth": 20,
   "capacity": "1048576",
   "last_index": "42",
-  "root": { "hash": "<base64>" },
-  "address": { "address": "EQ..." } }
+  "root": "<hex>",
+  "address": { "address": "0:ab..." } }
 ```
-- `capacity` and `last_index` are strings; `depth` is a number.
-- `address` is wrapped in an object (matches Go's custom `myaddress.Address` marshaling).
+- `capacity = (1n << BigInt(depth)).toString(10)`; `last_index` is stringified. `depth` is a number.
+- `address` wraps the raw address string in `{ "address": ... }` (parity with Go's `myaddress.Address` marshaling). When unset, the field is `null`.
 
 **`GET /admin/rediscover`** → `"ok"` (200) | `"nothing to rediscover"` (406) | empty 500.
 
@@ -200,7 +225,7 @@ CORS: same three allowed origins, methods, and headers as the Go config. `ITEMS_
 
 ### DTO mappers
 
-All four JSON shapes are produced by explicit mapper functions (`toItemsResponse`, `toItemResponse`, `toStateResponse`). These are the parity surface — tested against Go-captured fixtures.
+All four JSON shapes live in `src/http/dto.ts` and are produced by explicit mapper functions (`toItemsResponse`, `toItemResponse`, `toStateResponse`, plus helpers `addressToRaw`, `nodeToHex`, `cellToBase64`, `buildProofCell`). Returning plain objects avoids any `toJSON` surprises at Fastify serialization time — `@ton/core`'s `Cell` and `Address` classes do not supply matching `toJSON` methods, so every field is converted explicitly at the mapper boundary. These mappers are the parity surface and are the primary target of `test/dto.test.ts`.
 
 ### Logging
 
@@ -258,7 +283,7 @@ The helper functions `getNodesToUpdate` and `getNodesToProvide` (pure bit-twiddl
 
 Two responsibilities, one file:
 
-1. **Write `DATA_DIR/upd/<version>.json`** — byte-level parity with Go's `updates.Create` / `updates.Update`:
+1. **Write `DATA_DIR/upd/<version>.json`** — parity with Go's `updates.Create` / `updates.Update`:
 
 ```json
 // v=1 (create)
@@ -267,13 +292,14 @@ Two responsibilities, one file:
 // v>1 (update)
 { "type": "update",
   "root": "<hex>",
-  "updates": { "<bit-depth>": { "index": <node-idx>, "node": { "hash": "<base64>" } } },
-  "hashes":  { "<node-idx>": { "hash": "<base64>" } },
+  "updates": { "<bit-depth>": { "index": <node-idx>, "node": "<hex>" } },
+  "hashes":  { "<node-idx>": "<hex>" },
   "new_last_index": <n> }
 ```
-- `root` is hex; `node.hash` is base64; map keys are stringified integers (Go int-keyed map JSON encoding).
+- `root` is hex, and every `MerkleNode` value is hex too (via `MerkleNode.toJSON`). Map keys are stringified integers.
+- **Key ordering.** Go's `encoding/json` sorts `map[int64]X` keys numerically; `Object.keys(...).sort()` in JS is lexicographic, but V8's `JSON.stringify` then re-sorts integer-like string keys in numeric order before emission. The two runtimes happen to agree. The explicit `sortKeys` helper in `src/updates.ts` is therefore a no-op for the integer-keyed submaps, but it's kept in place because it does matter for the genuinely-string-keyed case and documents intent.
 
-2. **Build the `genupd` TON cell** — reads one of the above JSON files and emits the BOC payload the operator signs. Parity-critical alongside `proof_cell`.
+2. **Build the `genupd` TON cell** — reads one of the above JSON files and emits the BOC payload the operator signs. Parity-critical alongside `proof_cell`. The TVM bytecodes for the item and collection contracts are copied verbatim as hex constants from Go `cmd/ctl/main.go` (`itemCodeB` / `collectionCodeB`).
 
 ## `ctl` CLI (`src/bin/ctl.ts`)
 
@@ -298,23 +324,17 @@ Exit codes match Go.
 `src/hash.ts` is a pure module porting Go's `hash/hash.go`:
 
 ```ts
-export type Node = { hash: Uint8Array };   // 32 bytes
-export function Nodes(l: Node, r: Node): Node;
-export const ZeroNodes: readonly Node[];
+export function hashNodes(a: MerkleNode, b: MerkleNode): MerkleNode;
+export const ZeroNodes: readonly MerkleNode[];    // length = MAX_LEVELS (30)
 ```
 
-`@ton/core` and `tonutils-go` are independent implementations of the TON cell spec. They agree on hashes *by construction* — but only if fed the same cell layout. Subtle differences in ref-vs-slice or bit alignment produce silent divergence. Fixture testing is the only reliable check.
+`MerkleNode` itself lives in `src/types.ts` as a class wrapping a 32-byte `Uint8Array`, with a `toJSON()` that emits the lowercase hex string used throughout the wire protocol.
 
-### Parity test harness (runs before Go deletion)
+`@ton/core` and `tonutils-go` are independent implementations of the TON cell spec. They agree on hashes *by construction* — but only if fed the same cell layout. Subtle differences in ref-vs-slice or bit alignment produce silent divergence. Unit tests pin the recurrence `ZeroNodes[i] = hashNodes(ZeroNodes[i-1], ZeroNodes[i-1])` and exercise `buildProofCell` / `buildUpdateCell` shape end-to-end so regressions show up locally.
 
-1. Capture fixtures from the running Go service into `test/parity/fixtures/`:
-   - `ZeroNodes[0..30]` — 31 × 32-byte hex strings
-   - `Nodes(a, b)` outputs for edge-case inputs
-   - Full `proof_cell` BOCs for items 0, 1, mid, last
-   - Full `updates/1.json` (create) and `updates/2.json` (update)
-   - `ctl genupd` deeplink output for both variants
-2. Vitest tests in `test/parity/` assert byte-equality.
-3. **Go is not deleted until all fixtures pass.** This is the migration gate.
+### No Go-captured parity fixtures
+
+Earlier drafts of this spec planned a "capture golden fixtures from the running Go service, gate deletion on byte-equality" harness. That was dropped once the deployment model was confirmed as a clean-slate cutover — wiping state and re-running `ctl migrate` → `ctl add` → `/admin/rediscover` → `ctl genupd`. Clients will talk only to the TS service post-cutover, and the TVM contract bytecodes are copied verbatim from Go, so the only parity surface that actually matters is conformance to the TON cNFT spec, which `@ton/core` enforces by construction. The unit tests cover the pure modules; end-to-end coverage comes from running the real stack during cutover.
 
 ## Config (`src/config.ts`)
 
@@ -357,12 +377,17 @@ CMD ["node", "dist/bin/server.js"]
 
 ## Testing
 
-**Vitest.** Two layers:
+**Vitest**, flat `test/` directory. One file per module-under-test:
 
-1. **Unit** (`test/unit/`) — pure modules: `hash.ts`, DTO mappers, `getNodesToUpdate` / `getNodesToProvide`, config validation.
-2. **Parity** (`test/parity/`) — golden fixtures from the Go service. The deletion gate.
+- `types.test.ts` — `MerkleNode` construction, hex round-trip, `toJSON` parity, `equals`.
+- `hash.test.ts` — `hashNodes` determinism + order sensitivity; `ZeroNodes` length and recurrence.
+- `rediscover.test.ts` — `getNodesToUpdate` subtree collapsing and `getNodesToProvide` sibling/ancestor logic (pure bit-twiddling).
+- `state.test.ts` — `StateHolder` get/set and `emptyState` defaults.
+- `updates.test.ts` — `serializeUpdate` for create + update variants, integer-key numeric order, string-key lex order.
+- `config.test.ts` — zod validation: happy path, default, missing-var, range, URL, port.
+- `dto.test.ts` — `addressToRaw`, `nodeToHex`, `cellToBase64`, all response mappers, and `buildProofCell` structural checks against a fake `Storage` that returns `null` (forcing `ZeroNodes` fallback).
 
-No separate "integration" layer with `mongodb-memory-server`. End-to-end coverage comes from running the real stack via `docker-compose up` during cutover, which the operator does anyway. The parity fixtures cover every shape clients actually depend on.
+No mongodb-memory-server, no parity layer, no HTTP integration harness. The unit tests cover what's worth pinning; the rest is validated at cutover by running the real stack.
 
 ## README
 
@@ -370,8 +395,7 @@ Rewritten for the new flow: `npm ci` + `npm run build` replace `go build`, `ctl`
 
 ## Migration checklist (one-shot cutover)
 
-1. Capture golden fixtures from the running Go service.
-2. Implement TS port on a branch. Unit + parity tests green.
-3. Delete all Go files (`cmd/`, `http/`, `provider/`, `state/`, `hash/`, `updates/`, `types/`, `config/`, `address/`, `data/`, `server/`, `migrations/`, `go.mod`, `go.sum`).
-4. Merge.
-5. Operator deploys: wipe `DATA_DIR` and Postgres, stand up Mongo, run `ctl migrate` → `ctl add owners.txt` → `/admin/rediscover` → `ctl genupd` → deeplink → `/admin/setaddr` → wait for `"commited state"`.
+1. Implement TS port on a branch. Unit tests green, `npm run build` clean.
+2. Delete all Go files (`cmd/`, `http/`, `provider/`, `state/`, `hash/`, `updates/`, `types/`, `config/`, `address/`, `data/`, `server/`, `migrations/`, `go.mod`, `go.sum`) and rewrite `README.md` for the Node stack.
+3. Merge.
+4. Operator deploys: wipe `DATA_DIR` and Postgres, stand up Mongo, run `ctl migrate` → `ctl add owners.txt` → `/admin/rediscover` → `ctl genupd` → deeplink → `/admin/setaddr` → wait for the watcher's `"commited state"` log line.

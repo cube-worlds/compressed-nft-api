@@ -1,6 +1,10 @@
 /.env
-/ctl
-/server
 /*.txt
 /apidata/*
 .vscode
+node_modules/
+dist/
+coverage/
+*.log
+backup.sh
+update.sh

@@ -1,19 +1,25 @@
 version: '3.1'
 
 services:
-  db:
-    image: postgres
+  mongo:
+    image: mongo:7
     restart: always
-    environment:
-      POSTGRES_PASSWORD: example
-      POSTGRES_DB: merkleapi
+    volumes:
+      - mongodata:/data/db
+    ports:
+      - '27017:27017'
 
   api:
-    build: ''
+    build: .
     ports:
-      - 8080:8080
+      - '8080:8080'
     env_file: .env
+    environment:
+      MONGO_URI: mongodb://mongo:27017
     volumes:
-      - ./dockerapidata:/apidata
+      - ./dockerapidata:/app/apidata
     depends_on:
-      - db
+      - mongo
+
+volumes:
+  mongodata:
