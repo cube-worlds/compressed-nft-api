@@ -2,6 +2,7 @@
 /*.txt
 /apidata/*
 .vscode
+.claude/
 node_modules/
 dist/
 coverage/
